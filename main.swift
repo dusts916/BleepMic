@@ -108,6 +108,74 @@ func getDeviceNominalSampleRate(id: AudioDeviceID) -> Double {
     return 48000.0
 }
 
+func isOtherProcessUsingDeviceInput(deviceID: AudioDeviceID) -> Bool {
+    guard deviceID != 0 else { return false }
+    if #available(macOS 14.2, *) {
+        var listAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &dataSize) == noErr,
+              dataSize > 0 else {
+            return false
+        }
+        let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
+        var procIDs = [AudioObjectID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &dataSize, &procIDs) == noErr else {
+            return false
+        }
+
+        let myPID = getpid()
+        for procID in procIDs {
+            var pidAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyPID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var pid: pid_t = 0
+            var pidSize = UInt32(MemoryLayout<pid_t>.size)
+            guard AudioObjectGetPropertyData(procID, &pidAddr, 0, nil, &pidSize, &pid) == noErr,
+                  pid != myPID else {
+                continue
+            }
+
+            var runningAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyIsRunningInput,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var isRunning: UInt32 = 0
+            var runningSize = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(procID, &runningAddr, 0, nil, &runningSize, &isRunning) == noErr,
+                  isRunning != 0 else {
+                continue
+            }
+
+            var devAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var devSize: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(procID, &devAddr, 0, nil, &devSize) == noErr,
+                  devSize > 0 else {
+                continue
+            }
+            let devCount = Int(devSize) / MemoryLayout<AudioObjectID>.size
+            var devIDs = [AudioObjectID](repeating: 0, count: devCount)
+            guard AudioObjectGetPropertyData(procID, &devAddr, 0, nil, &devSize, &devIDs) == noErr else {
+                continue
+            }
+            if devIDs.contains(deviceID) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
 // MARK: - Thread-Safe Audio Ring Buffer (Mono Float32)
 
 final class MonoRingBuffer {
@@ -499,27 +567,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var selectedVirtualID: AudioDeviceID = 0
     private var selectedMonitorID: AudioDeviceID = 0
     private var statusMessage: String = "待機中"
+    private var autoStopEnabled: Bool = true
+    private var autoStopTimer: Timer?
+    private var hasSeenVirtualConsumer: Bool = false
+    private var idleTicksSinceConsumerLeft: Int = 0
+    private var sleepObserver: NSObjectProtocol?
 
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        if UserDefaults.standard.object(forKey: "autoStopEnabled") != nil {
+            autoStopEnabled = UserDefaults.standard.bool(forKey: "autoStopEnabled")
+        }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         refreshDevices()
         installGlobalHotkey()
+        installSleepObserver()
         updateStatusItem()
         rebuildMenu()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         stopRouting()
+        if let obs = sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            sleepObserver = nil
+        }
         if let ref = hotKeyRef {
             UnregisterEventHotKey(ref)
         }
         if let handler = eventHandlerRef {
             RemoveEventHandler(handler)
         }
+    }
+
+    private func installSleepObserver() {
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self, self.isRouting, self.autoStopEnabled else { return }
+            self.stopRouting(reason: "系統休眠，已自動停止")
+        }
+    }
+
+    private func startAutoStopMonitor() {
+        stopAutoStopMonitor()
+        guard autoStopEnabled else { return }
+        hasSeenVirtualConsumer = false
+        idleTicksSinceConsumerLeft = 0
+        autoStopTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.isRouting, self.autoStopEnabled else { return }
+            if isOtherProcessUsingDeviceInput(deviceID: self.selectedVirtualID) {
+                self.hasSeenVirtualConsumer = true
+                self.idleTicksSinceConsumerLeft = 0
+            } else if self.hasSeenVirtualConsumer {
+                self.idleTicksSinceConsumerLeft += 1
+                if self.idleTicksSinceConsumerLeft >= 5 {
+                    self.stopRouting(reason: "偵測到無通話，已自動停止")
+                }
+            }
+        }
+    }
+
+    private func stopAutoStopMonitor() {
+        autoStopTimer?.invalidate()
+        autoStopTimer = nil
+        hasSeenVirtualConsumer = false
+        idleTicksSinceConsumerLeft = 0
     }
 
     private func installGlobalHotkey() {
@@ -675,18 +793,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         isRouting = true
+        startAutoStopMonitor()
         updateStatusItem()
         rebuildMenu()
     }
 
-    private func stopRouting() {
+    private func stopRouting(reason: String = "已停止") {
+        stopAutoStopMonitor()
         sharedState.isBleeping = false
         micUnit.stop()
         virtualOutputUnit.stop()
         monitorOutputUnit.stop()
         isRouting = false
-        statusMessage = "已停止"
+        statusMessage = reason
         updateStatusItem()
+        rebuildMenu()
+    }
+
+    @objc private func toggleAutoStop() {
+        autoStopEnabled.toggle()
+        UserDefaults.standard.set(autoStopEnabled, forKey: "autoStopEnabled")
+        if isRouting {
+            if autoStopEnabled {
+                startAutoStopMonitor()
+            } else {
+                stopAutoStopMonitor()
+            }
+        }
         rebuildMenu()
     }
 
@@ -790,6 +923,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bleepItem.target = self
         bleepItem.isEnabled = isRouting
         menu.addItem(bleepItem)
+
+        let autoStopItem = NSMenuItem(title: "自動停止路由（無通話／休眠）", action: #selector(toggleAutoStop), keyEquivalent: "")
+        autoStopItem.target = self
+        autoStopItem.state = autoStopEnabled ? .on : .off
+        menu.addItem(autoStopItem)
 
         menu.addItem(.separator())
 
