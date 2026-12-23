@@ -8,6 +8,10 @@ A lightweight macOS menu-bar push-to-bleep utility. Hold **`⌥⌘B`** during vo
 - **No custom kernel/HAL driver needed**: Routes through the existing `BlackHole 2ch` virtual audio device.
 - **Works with any voice app**: Operates at the macOS audio layer (Discord, Zoom, FaceTime, etc.).
 - **Avoids Bluetooth HFP switching**: Remembers your last selected devices and prefers the built-in mic over Bluetooth inputs on first launch.
+- **Independent bleep volume sliders**: Separate sliders for virtual output (sent to others) and local monitor, each capped at 50% (default 20%).
+- **Auto-stop on sleep / clamshell close**: Automatically stops audio routing when the Mac sleeps or the lid is closed (toggleable in the menu).
+- **Dynamic device tracking**: Tracks devices by UID and refreshes automatically on CoreAudio device changes, wake, or menu open — smoothly rebinding when device IDs change (e.g., Bluetooth reconnects or Continuity Microphone switching between wireless and USB).
+- **Built-in diagnostic log**: Lightweight rotating log at `~/Library/Logs/BleepMic/bleepmic.log`, accessible from the menu bar (`打開日誌檔…`).
 - **Minimal menu-bar UI**: Fixed-width SF Symbols icons (`microphone.badge.xmark.fill` idle / `microphone.fill` routing / `microphone.slash.fill` bleeping).
 
 ## Requirements

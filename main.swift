@@ -4,7 +4,67 @@ import AVFoundation
 import Carbon.HIToolbox
 import CoreAudio
 import Foundation
+import IOKit
 import os
+
+// MARK: - Lightweight File Logger
+
+final class AppLogger {
+    static let shared = AppLogger()
+
+    let logURL: URL
+    private let queue = DispatchQueue(label: "com.dustlee.BleepMic.logger", qos: .utility)
+    private let formatter: ISO8601DateFormatter
+    private let maxBytes: UInt64 = 2 * 1024 * 1024
+
+    private init() {
+        let logsDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/BleepMic", isDirectory: true)
+        try? FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        self.logURL = logsDir.appendingPathComponent("bleepmic.log")
+        let fmt = ISO8601DateFormatter()
+        fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        fmt.timeZone = .current
+        self.formatter = fmt
+    }
+
+    func log(_ message: String) {
+        let ts = formatter.string(from: Date())
+        let line = "[\(ts)] \(message)\n"
+        queue.async { [logURL, maxBytes] in
+            let fm = FileManager.default
+            if let attrs = try? fm.attributesOfItem(atPath: logURL.path),
+               let size = attrs[.size] as? UInt64,
+               size > maxBytes {
+                let backupURL = logURL.deletingLastPathComponent().appendingPathComponent("bleepmic.prev.log")
+                try? fm.removeItem(at: backupURL)
+                try? fm.moveItem(at: logURL, to: backupURL)
+            }
+            guard let data = line.data(using: .utf8) else { return }
+            if fm.fileExists(atPath: logURL.path) {
+                if let handle = try? FileHandle(forWritingTo: logURL) {
+                    _ = try? handle.seekToEnd()
+                    try? handle.write(contentsOf: data)
+                    try? handle.close()
+                }
+            } else {
+                try? data.write(to: logURL, options: .atomic)
+            }
+        }
+    }
+}
+
+// MARK: - Power / Clamshell Helper
+
+func isClamshellClosed() -> Bool {
+    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+    guard service != 0 else { return false }
+    defer { IOObjectRelease(service) }
+    guard let prop = IORegistryEntryCreateCFProperty(service, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else {
+        return false
+    }
+    return (prop as? Bool) ?? false
+}
 
 // MARK: - CoreAudio Device Helpers
 
@@ -14,6 +74,48 @@ struct AudioDeviceInfo: Equatable {
     let name: String
     let hasInput: Bool
     let hasOutput: Bool
+    let transportType: UInt32
+
+    var transportCode: String {
+        let v = transportType
+        let bytes: [UInt8] = [
+            UInt8((v >> 24) & 0xff),
+            UInt8((v >> 16) & 0xff),
+            UInt8((v >> 8) & 0xff),
+            UInt8(v & 0xff)
+        ]
+        if bytes.allSatisfy({ $0 >= 32 && $0 <= 126 }),
+           let s = String(bytes: bytes, encoding: .ascii) {
+            return s.trimmingCharacters(in: .whitespaces)
+        }
+        return String(format: "0x%08x", v)
+    }
+}
+
+func isDeviceAlive(id: AudioDeviceID) -> Bool {
+    guard id != 0 else { return false }
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyDeviceIsAlive,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var alive: UInt32 = 0
+    var dataSize = UInt32(MemoryLayout<UInt32>.size)
+    let status = AudioObjectGetPropertyData(id, &address, 0, nil, &dataSize, &alive)
+    return status == noErr && alive != 0
+}
+
+func getDeviceTransportType(id: AudioDeviceID) -> UInt32 {
+    guard id != 0 else { return 0 }
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyTransportType,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var transport: UInt32 = 0
+    var dataSize = UInt32(MemoryLayout<UInt32>.size)
+    AudioObjectGetPropertyData(id, &address, 0, nil, &dataSize, &transport)
+    return transport
 }
 
 func getAllAudioDevices() -> [AudioDeviceInfo] {
@@ -33,18 +135,21 @@ func getAllAudioDevices() -> [AudioDeviceInfo] {
     }
 
     return deviceIDs.compactMap { id in
-        guard let name = getDeviceStringProperty(id: id, selector: kAudioObjectPropertyName),
+        guard isDeviceAlive(id: id),
+              let name = getDeviceStringProperty(id: id, selector: kAudioObjectPropertyName),
               let uid = getDeviceStringProperty(id: id, selector: kAudioDevicePropertyDeviceUID) else {
             return nil
         }
         let inputChannels = getChannelCount(id: id, scope: kAudioObjectPropertyScopeInput)
         let outputChannels = getChannelCount(id: id, scope: kAudioObjectPropertyScopeOutput)
+        let transport = getDeviceTransportType(id: id)
         return AudioDeviceInfo(
             id: id,
             uid: uid,
             name: name,
             hasInput: inputChannels > 0,
-            hasOutput: outputChannels > 0
+            hasOutput: outputChannels > 0,
+            transportType: transport
         )
     }
 }
@@ -108,8 +213,9 @@ func getDeviceNominalSampleRate(id: AudioDeviceID) -> Double {
     return 48000.0
 }
 
-func isOtherProcessUsingDeviceInput(deviceID: AudioDeviceID) -> Bool {
-    guard deviceID != 0 else { return false }
+func describeOtherAudioProcesses(usingDevice deviceID: AudioDeviceID) -> [String] {
+    guard deviceID != 0 else { return [] }
+    var matches: [String] = []
     if #available(macOS 14.2, *) {
         var listAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyProcessObjectList,
@@ -119,12 +225,12 @@ func isOtherProcessUsingDeviceInput(deviceID: AudioDeviceID) -> Bool {
         var dataSize: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &dataSize) == noErr,
               dataSize > 0 else {
-            return false
+            return []
         }
         let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
         var procIDs = [AudioObjectID](repeating: 0, count: count)
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &dataSize, &procIDs) == noErr else {
-            return false
+            return []
         }
 
         let myPID = getpid()
@@ -141,18 +247,6 @@ func isOtherProcessUsingDeviceInput(deviceID: AudioDeviceID) -> Bool {
                 continue
             }
 
-            var runningAddr = AudioObjectPropertyAddress(
-                mSelector: kAudioProcessPropertyIsRunningInput,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            var isRunning: UInt32 = 0
-            var runningSize = UInt32(MemoryLayout<UInt32>.size)
-            guard AudioObjectGetPropertyData(procID, &runningAddr, 0, nil, &runningSize, &isRunning) == noErr,
-                  isRunning != 0 else {
-                continue
-            }
-
             var devAddr = AudioObjectPropertyAddress(
                 mSelector: kAudioProcessPropertyDevices,
                 mScope: kAudioObjectPropertyScopeGlobal,
@@ -165,15 +259,34 @@ func isOtherProcessUsingDeviceInput(deviceID: AudioDeviceID) -> Bool {
             }
             let devCount = Int(devSize) / MemoryLayout<AudioObjectID>.size
             var devIDs = [AudioObjectID](repeating: 0, count: devCount)
-            guard AudioObjectGetPropertyData(procID, &devAddr, 0, nil, &devSize, &devIDs) == noErr else {
+            guard AudioObjectGetPropertyData(procID, &devAddr, 0, nil, &devSize, &devIDs) == noErr,
+                  devIDs.contains(deviceID) else {
                 continue
             }
-            if devIDs.contains(deviceID) {
-                return true
-            }
+
+            var runningIn: UInt32 = 0
+            var runningInAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyIsRunningInput,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var rSize = UInt32(MemoryLayout<UInt32>.size)
+            AudioObjectGetPropertyData(procID, &runningInAddr, 0, nil, &rSize, &runningIn)
+
+            var runningOut: UInt32 = 0
+            var runningOutAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyIsRunningOutput,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            rSize = UInt32(MemoryLayout<UInt32>.size)
+            AudioObjectGetPropertyData(procID, &runningOutAddr, 0, nil, &rSize, &runningOut)
+
+            let name = NSRunningApplication(processIdentifier: pid)?.localizedName ?? "pid:\(pid)"
+            matches.append("\(name)(pid=\(pid),in=\(runningIn),out=\(runningOut),devs=\(devIDs))")
         }
     }
-    return false
+    return matches
 }
 
 // MARK: - Thread-Safe Audio Ring Buffer (Mono Float32)
@@ -269,9 +382,13 @@ struct BleepGenerator {
 // MARK: - Shared Audio State
 
 final class SharedAudioState {
+    static let maxBleepVolume: Float = 0.50
+    static let defaultBleepVolume: Float = 0.20
+
     private struct Params {
         var isBleeping: Bool = false
-        var bleepVolume: Float = 0.35
+        var virtualBleepVolume: Float = SharedAudioState.defaultBleepVolume
+        var monitorBleepVolume: Float = SharedAudioState.defaultBleepVolume
     }
 
     let ringBuffer = MonoRingBuffer(capacity: 48000)
@@ -285,9 +402,20 @@ final class SharedAudioState {
         set { params.withLock { $0.isBleeping = newValue } }
     }
 
-    var bleepVolume: Float {
-        get { params.withLock { $0.bleepVolume } }
-        set { params.withLock { $0.bleepVolume = newValue } }
+    var virtualBleepVolume: Float {
+        get { params.withLock { $0.virtualBleepVolume } }
+        set {
+            let clamped = min(max(newValue, 0.0), Self.maxBleepVolume)
+            params.withLock { $0.virtualBleepVolume = clamped }
+        }
+    }
+
+    var monitorBleepVolume: Float {
+        get { params.withLock { $0.monitorBleepVolume } }
+        set {
+            let clamped = min(max(newValue, 0.0), Self.maxBleepVolume)
+            params.withLock { $0.monitorBleepVolume = clamped }
+        }
     }
 }
 
@@ -518,9 +646,9 @@ final class AudioOutputUnit {
         }
 
         let active = sharedState.isBleeping
-        let vol = sharedState.bleepVolume
 
         if mode == .virtualMic {
+            let vol = sharedState.virtualBleepVolume
             if scratchBuffer.count < frames {
                 scratchBuffer = [Float](repeating: 0, count: frames)
             }
@@ -537,6 +665,7 @@ final class AudioOutputUnit {
                 }
             }
         } else {
+            let vol = sharedState.monitorBleepVolume
             for i in 0..<frames {
                 let bleepSample = sharedState.monitorBleep.nextSample(active: active, volume: vol)
                 left[i] = bleepSample
@@ -554,8 +683,9 @@ private let audioOutputCallback: AURenderCallback = { inRefCon, _, _, _, inNumbe
 
 // MARK: - App Delegate (Menu Bar + Hotkey)
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
+    private let statusMenu = NSMenu()
     private let sharedState = SharedAudioState()
     private lazy var micUnit = MicInputUnit(sharedState: sharedState)
     private lazy var virtualOutputUnit = AudioOutputUnit(sharedState: sharedState, mode: .virtualMic)
@@ -566,34 +696,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var selectedInputID: AudioDeviceID = 0
     private var selectedVirtualID: AudioDeviceID = 0
     private var selectedMonitorID: AudioDeviceID = 0
+    private var selectedInputUID: String?
+    private var selectedVirtualUID: String?
+    private var selectedMonitorUID: String?
     private var statusMessage: String = "待機中"
     private var autoStopEnabled: Bool = true
-    private var autoStopTimer: Timer?
-    private var hasSeenVirtualConsumer: Bool = false
-    private var idleTicksSinceConsumerLeft: Int = 0
+    private var clamshellTimer: Timer?
+    private var lastProcSnapshot: String = ""
+    private var diagTickCounter: Int = 0
     private var sleepObserver: NSObjectProtocol?
+    private var screenSleepObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+    private var deviceListListenerBlock: AudioObjectPropertyListenerBlock?
+    private var pendingDeviceRefreshWorkItem: DispatchWorkItem?
+
+    private var virtualVolumeLabel: NSTextField?
+    private var monitorVolumeLabel: NSTextField?
 
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        if UserDefaults.standard.object(forKey: "autoStopEnabled") != nil {
-            autoStopEnabled = UserDefaults.standard.bool(forKey: "autoStopEnabled")
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: "autoStopEnabled") != nil {
+            autoStopEnabled = defaults.bool(forKey: "autoStopEnabled")
         }
+        if defaults.object(forKey: "virtualBleepVolume") != nil {
+            sharedState.virtualBleepVolume = defaults.float(forKey: "virtualBleepVolume")
+        }
+        if defaults.object(forKey: "monitorBleepVolume") != nil {
+            sharedState.monitorBleepVolume = defaults.float(forKey: "monitorBleepVolume")
+        }
+        selectedInputUID = defaults.string(forKey: "selectedInputUID")
+        selectedVirtualUID = defaults.string(forKey: "selectedVirtualUID")
+        selectedMonitorUID = defaults.string(forKey: "selectedMonitorUID")
+        AppLogger.shared.log("app_launch autoStop=\(autoStopEnabled) virtVol=\(Int((sharedState.virtualBleepVolume * 100).rounded()))% monVol=\(Int((sharedState.monitorBleepVolume * 100).rounded()))% clamshellClosed=\(isClamshellClosed())")
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        refreshDevices()
+        statusMenu.delegate = self
+        statusItem.menu = statusMenu
+        refreshDevices(logIfChanged: true)
         installGlobalHotkey()
         installSleepObserver()
+        installDeviceListListener()
         updateStatusItem()
         rebuildMenu()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        stopRouting()
+        AppLogger.shared.log("app_terminate")
+        stopRouting(reason: "程式結束")
+        pendingDeviceRefreshWorkItem?.cancel()
+        pendingDeviceRefreshWorkItem = nil
+        uninstallDeviceListListener()
+        let nc = NSWorkspace.shared.notificationCenter
         if let obs = sleepObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            nc.removeObserver(obs)
             sleepObserver = nil
+        }
+        if let obs = screenSleepObserver {
+            nc.removeObserver(obs)
+            screenSleepObserver = nil
+        }
+        if let obs = wakeObserver {
+            nc.removeObserver(obs)
+            wakeObserver = nil
         }
         if let ref = hotKeyRef {
             UnregisterEventHotKey(ref)
@@ -604,40 +771,167 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func installSleepObserver() {
-        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        let nc = NSWorkspace.shared.notificationCenter
+        sleepObserver = nc.addObserver(
             forName: NSWorkspace.willSleepNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            AppLogger.shared.log("event willSleepNotification isRouting=\(self?.isRouting ?? false) autoStop=\(self?.autoStopEnabled ?? false)")
             guard let self = self, self.isRouting, self.autoStopEnabled else { return }
             self.stopRouting(reason: "系統休眠，已自動停止")
         }
-    }
 
-    private func startAutoStopMonitor() {
-        stopAutoStopMonitor()
-        guard autoStopEnabled else { return }
-        hasSeenVirtualConsumer = false
-        idleTicksSinceConsumerLeft = 0
-        autoStopTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            guard let self = self, self.isRouting, self.autoStopEnabled else { return }
-            if isOtherProcessUsingDeviceInput(deviceID: self.selectedVirtualID) {
-                self.hasSeenVirtualConsumer = true
-                self.idleTicksSinceConsumerLeft = 0
-            } else if self.hasSeenVirtualConsumer {
-                self.idleTicksSinceConsumerLeft += 1
-                if self.idleTicksSinceConsumerLeft >= 5 {
-                    self.stopRouting(reason: "偵測到無通話，已自動停止")
-                }
-            }
+        screenSleepObserver = nc.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            let closed = isClamshellClosed()
+            AppLogger.shared.log("event screensDidSleepNotification clamshellClosed=\(closed) isRouting=\(self?.isRouting ?? false) autoStop=\(self?.autoStopEnabled ?? false)")
+            guard let self = self, self.isRouting, self.autoStopEnabled, closed else { return }
+            self.stopRouting(reason: "偵測到筆電闔蓋，已自動停止")
+        }
+
+        wakeObserver = nc.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            AppLogger.shared.log("event didWakeNotification")
+            self?.scheduleDeviceRefresh(source: "didWake")
         }
     }
 
-    private func stopAutoStopMonitor() {
-        autoStopTimer?.invalidate()
-        autoStopTimer = nil
-        hasSeenVirtualConsumer = false
-        idleTicksSinceConsumerLeft = 0
+    private func installDeviceListListener() {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleDeviceRefresh(source: "coreaudio_devices_changed")
+        }
+        let status = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            DispatchQueue.main,
+            block
+        )
+        if status == noErr {
+            deviceListListenerBlock = block
+        } else {
+            AppLogger.shared.log("device_listener_install_failed err=\(status)")
+        }
+    }
+
+    private func uninstallDeviceListListener() {
+        guard let block = deviceListListenerBlock else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectRemovePropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            DispatchQueue.main,
+            block
+        )
+        deviceListListenerBlock = nil
+    }
+
+    private func scheduleDeviceRefresh(source: String) {
+        pendingDeviceRefreshWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.handleDeviceListChanged(source: source)
+        }
+        pendingDeviceRefreshWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    private func handleDeviceListChanged(source: String) {
+        let prevDevices = devices
+        let prevInputID = selectedInputID
+        let prevVirtualID = selectedVirtualID
+        let prevMonitorID = selectedMonitorID
+        let prevInputUID = prevDevices.first(where: { $0.id == prevInputID })?.uid
+        let prevVirtualUID = prevDevices.first(where: { $0.id == prevVirtualID })?.uid
+        let prevMonitorUID = prevDevices.first(where: { $0.id == prevMonitorID })?.uid
+
+        refreshDevices(logIfChanged: true, source: source)
+
+        if isRouting {
+            let inputStillSameID = devices.contains(where: { $0.id == prevInputID && $0.hasInput })
+            let virtStillSameID = devices.contains(where: { $0.id == prevVirtualID && $0.hasOutput })
+            let monStillSameID = prevMonitorID == 0 || devices.contains(where: { $0.id == prevMonitorID && $0.hasOutput })
+
+            if !inputStillSameID || !virtStillSameID {
+                let canRebindInput = prevInputUID != nil && devices.contains(where: { $0.uid == prevInputUID && $0.hasInput })
+                let canRebindVirt = prevVirtualUID != nil && devices.contains(where: { $0.uid == prevVirtualUID && $0.hasOutput })
+                if (inputStillSameID || canRebindInput) && (virtStillSameID || canRebindVirt) {
+                    AppLogger.shared.log("routing_rebind source=\(source) in=\(prevInputID)->\(selectedInputID) virt=\(prevVirtualID)->\(selectedVirtualID)")
+                    startRouting()
+                    return
+                } else {
+                    stopRouting(reason: "音訊裝置已中斷連線")
+                    return
+                }
+            }
+
+            if !monStillSameID {
+                if let uid = prevMonitorUID, let newMon = devices.first(where: { $0.uid == uid && $0.hasOutput }) {
+                    selectedMonitorID = newMon.id
+                    let rate = getDeviceNominalSampleRate(id: selectedInputID)
+                    let monStatus = monitorOutputUnit.start(deviceID: newMon.id, sampleRate: rate)
+                    AppLogger.shared.log("monitor_rebind source=\(source) mon=\(prevMonitorID)->\(newMon.id) err=\(monStatus)")
+                    statusMessage = (monStatus == noErr) ? "路由運作中" : "監聽啟動失敗 (err \(monStatus))，但虛擬輸出已開啟"
+                } else {
+                    monitorOutputUnit.stop()
+                    AppLogger.shared.log("monitor_disconnected source=\(source) prevMon=\(prevMonitorID)")
+                    statusMessage = "路由運作中（監聽裝置已斷線）"
+                }
+            }
+        }
+
+        rebuildMenu()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        refreshDevices(logIfChanged: true, source: "menuWillOpen")
+        populateMenu(menu)
+    }
+
+    private func startPowerAndDiagMonitor() {
+        stopPowerAndDiagMonitor()
+        lastProcSnapshot = ""
+        diagTickCounter = 0
+        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.isRouting else { return }
+            if self.autoStopEnabled && isClamshellClosed() {
+                AppLogger.shared.log("event clamshellClosed_detected_by_timer")
+                self.stopRouting(reason: "偵測到筆電闔蓋，已自動停止")
+                return
+            }
+            self.diagTickCounter += 1
+            if self.diagTickCounter == 1 || self.diagTickCounter % 5 == 0 {
+                let procs = describeOtherAudioProcesses(usingDevice: self.selectedVirtualID)
+                let snapshot = procs.isEmpty ? "none" : procs.joined(separator: "; ")
+                if snapshot != self.lastProcSnapshot {
+                    self.lastProcSnapshot = snapshot
+                    AppLogger.shared.log("diag virtualDevice=\(self.selectedVirtualID) procs=[\(snapshot)]")
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        clamshellTimer = timer
+    }
+
+    private func stopPowerAndDiagMonitor() {
+        clamshellTimer?.invalidate()
+        clamshellTimer = nil
+        lastProcSnapshot = ""
+        diagTickCounter = 0
     }
 
     private func installGlobalHotkey() {
@@ -674,34 +968,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func getDeviceTransportType(id: AudioDeviceID) -> UInt32 {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyTransportType,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var transport: UInt32 = 0
-        var dataSize = UInt32(MemoryLayout<UInt32>.size)
-        AudioObjectGetPropertyData(id, &address, 0, nil, &dataSize, &transport)
-        return transport
-    }
+    private func refreshDevices(logIfChanged: Bool = false, source: String = "manual") {
+        let prevSignature = devices.map { "\($0.id):\($0.uid):\($0.transportCode):\($0.hasInput ? 1 : 0)\($0.hasOutput ? 1 : 0)" }
+        let prevInputUID = devices.first(where: { $0.id == selectedInputID })?.uid ?? selectedInputUID
+        let prevVirtualUID = devices.first(where: { $0.id == selectedVirtualID })?.uid ?? selectedVirtualUID
+        let prevMonitorUID = devices.first(where: { $0.id == selectedMonitorID })?.uid ?? selectedMonitorUID
 
-    private func refreshDevices() {
         devices = getAllAudioDevices()
         let inputs = devices.filter { $0.hasInput }
         let outputs = devices.filter { $0.hasOutput }
         let defaults = UserDefaults.standard
 
         if selectedInputID == 0 || !inputs.contains(where: { $0.id == selectedInputID }) {
-            if let savedUID = defaults.string(forKey: "selectedInputUID"),
-               let match = inputs.first(where: { $0.uid == savedUID }) {
+            let preferredUID = prevInputUID ?? defaults.string(forKey: "selectedInputUID")
+            if let uid = preferredUID,
+               let match = inputs.first(where: { $0.uid == uid }) {
                 selectedInputID = match.id
-            } else if let builtIn = inputs.first(where: { getDeviceTransportType(id: $0.id) == kAudioDeviceTransportTypeBuiltIn }) {
+            } else if let builtIn = inputs.first(where: { $0.transportType == kAudioDeviceTransportTypeBuiltIn }) {
                 selectedInputID = builtIn.id
             } else {
                 let defID = getDefaultDevice(selector: kAudioHardwarePropertyDefaultInputDevice)
-                if getDeviceTransportType(id: defID) != kAudioDeviceTransportTypeBluetooth,
-                   getDeviceTransportType(id: defID) != kAudioDeviceTransportTypeBluetoothLE {
+                let defTransport = getDeviceTransportType(id: defID)
+                if defID != 0,
+                   inputs.contains(where: { $0.id == defID }),
+                   defTransport != kAudioDeviceTransportTypeBluetooth,
+                   defTransport != kAudioDeviceTransportTypeBluetoothLE {
                     selectedInputID = defID
                 } else {
                     selectedInputID = 0
@@ -709,8 +1000,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         if selectedVirtualID == 0 || !outputs.contains(where: { $0.id == selectedVirtualID }) {
-            if let savedUID = defaults.string(forKey: "selectedVirtualUID"),
-               let match = outputs.first(where: { $0.uid == savedUID }) {
+            let preferredUID = prevVirtualUID ?? defaults.string(forKey: "selectedVirtualUID")
+            if let uid = preferredUID,
+               let match = outputs.first(where: { $0.uid == uid }) {
                 selectedVirtualID = match.id
             } else if let bh = outputs.first(where: { $0.name.localizedCaseInsensitiveContains("BlackHole") }) {
                 selectedVirtualID = bh.id
@@ -719,23 +1011,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         if selectedMonitorID == 0 || !outputs.contains(where: { $0.id == selectedMonitorID }) {
-            if let savedUID = defaults.string(forKey: "selectedMonitorUID"),
-               let match = outputs.first(where: { $0.uid == savedUID }) {
+            let preferredUID = prevMonitorUID ?? defaults.string(forKey: "selectedMonitorUID")
+            if let uid = preferredUID,
+               let match = outputs.first(where: { $0.uid == uid }) {
                 selectedMonitorID = match.id
             } else {
-                selectedMonitorID = getDefaultDevice(selector: kAudioHardwarePropertyDefaultOutputDevice)
+                let defOut = getDefaultDevice(selector: kAudioHardwarePropertyDefaultOutputDevice)
+                selectedMonitorID = outputs.contains(where: { $0.id == defOut }) ? defOut : 0
             }
+        }
+
+        let newSignature = devices.map { "\($0.id):\($0.uid):\($0.transportCode):\($0.hasInput ? 1 : 0)\($0.hasOutput ? 1 : 0)" }
+        if logIfChanged && newSignature != prevSignature {
+            let summary = devices.map { "\($0.name)(id=\($0.id),tr=\($0.transportCode),io=\($0.hasInput ? "I" : "")\($0.hasOutput ? "O" : ""))" }.joined(separator: "; ")
+            AppLogger.shared.log("devices_updated source=\(source) selIn=\(selectedInputID) selVirt=\(selectedVirtualID) selMon=\(selectedMonitorID) list=[\(summary)]")
         }
     }
 
     private func startRouting() {
+        refreshDevices(logIfChanged: true, source: "startRouting")
+
         guard selectedInputID != 0 else {
+            stopPowerAndDiagMonitor()
+            micUnit.stop()
+            virtualOutputUnit.stop()
+            monitorOutputUnit.stop()
+            isRouting = false
             statusMessage = "錯誤：找不到輸入麥克風"
+            AppLogger.shared.log("routing_start_failed stage=no_input")
+            updateStatusItem()
             rebuildMenu()
             return
         }
         guard selectedVirtualID != 0 else {
+            stopPowerAndDiagMonitor()
+            micUnit.stop()
+            virtualOutputUnit.stop()
+            monitorOutputUnit.stop()
+            isRouting = false
             statusMessage = "錯誤：請先安裝並選擇 BlackHole 2ch"
+            AppLogger.shared.log("routing_start_failed stage=no_virtual")
+            updateStatusItem()
             rebuildMenu()
             return
         }
@@ -764,19 +1080,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         sharedState.ringBuffer.clear()
-        let rate = getDeviceNominalSampleRate(id: selectedInputID)
+        var rate = getDeviceNominalSampleRate(id: selectedInputID)
 
-        let inStatus = micUnit.start(deviceID: selectedInputID, sampleRate: rate)
+        var inStatus = micUnit.start(deviceID: selectedInputID, sampleRate: rate)
+        if inStatus != noErr {
+            let prevIn = selectedInputID
+            refreshDevices(logIfChanged: true, source: "startRouting_input_retry")
+            if selectedInputID != 0 && selectedInputID != prevIn {
+                rate = getDeviceNominalSampleRate(id: selectedInputID)
+                inStatus = micUnit.start(deviceID: selectedInputID, sampleRate: rate)
+            }
+        }
         guard inStatus == noErr else {
+            stopPowerAndDiagMonitor()
+            virtualOutputUnit.stop()
+            monitorOutputUnit.stop()
+            sharedState.isBleeping = false
+            isRouting = false
+            let inDev = devices.first(where: { $0.id == selectedInputID })
             statusMessage = "輸入啟動失敗 (err \(inStatus))"
+            AppLogger.shared.log("routing_start_failed stage=input in=\(inDev?.name ?? "unknown")(id=\(selectedInputID),tr=\(inDev?.transportCode ?? "?"),alive=\(isDeviceAlive(id: selectedInputID))) rate=\(rate) err=\(inStatus)")
+            updateStatusItem()
             rebuildMenu()
             return
         }
 
         let virtStatus = virtualOutputUnit.start(deviceID: selectedVirtualID, sampleRate: rate)
         guard virtStatus == noErr else {
+            stopPowerAndDiagMonitor()
             micUnit.stop()
+            monitorOutputUnit.stop()
+            sharedState.isBleeping = false
+            isRouting = false
+            let virtDev = devices.first(where: { $0.id == selectedVirtualID })
             statusMessage = "虛擬輸出啟動失敗 (err \(virtStatus))"
+            AppLogger.shared.log("routing_start_failed stage=virtual virt=\(virtDev?.name ?? "unknown")(id=\(selectedVirtualID),alive=\(isDeviceAlive(id: selectedVirtualID))) rate=\(rate) err=\(virtStatus)")
+            updateStatusItem()
             rebuildMenu()
             return
         }
@@ -789,23 +1128,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 statusMessage = "路由運作中"
             }
         } else {
+            monitorOutputUnit.stop()
             statusMessage = "路由運作中（無監聽）"
         }
 
         isRouting = true
-        startAutoStopMonitor()
+        let inDev = devices.first(where: { $0.id == selectedInputID })
+        let inName = inDev?.name ?? "unknown"
+        let inTr = inDev?.transportCode ?? "?"
+        let virtName = devices.first(where: { $0.id == selectedVirtualID })?.name ?? "unknown"
+        let monName = devices.first(where: { $0.id == selectedMonitorID })?.name ?? "none"
+        AppLogger.shared.log("routing_start in=\(inName)(id=\(selectedInputID),tr=\(inTr)) virt=\(virtName)(id=\(selectedVirtualID)) mon=\(monName)(id=\(selectedMonitorID)) rate=\(rate) status=\(statusMessage)")
+        startPowerAndDiagMonitor()
         updateStatusItem()
         rebuildMenu()
     }
 
     private func stopRouting(reason: String = "已停止") {
-        stopAutoStopMonitor()
+        stopPowerAndDiagMonitor()
         sharedState.isBleeping = false
         micUnit.stop()
         virtualOutputUnit.stop()
         monitorOutputUnit.stop()
+        let wasRouting = isRouting
         isRouting = false
         statusMessage = reason
+        if wasRouting {
+            AppLogger.shared.log("routing_stop reason=\(reason)")
+        }
         updateStatusItem()
         rebuildMenu()
     }
@@ -813,13 +1163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleAutoStop() {
         autoStopEnabled.toggle()
         UserDefaults.standard.set(autoStopEnabled, forKey: "autoStopEnabled")
-        if isRouting {
-            if autoStopEnabled {
-                startAutoStopMonitor()
-            } else {
-                stopAutoStopMonitor()
-            }
-        }
+        AppLogger.shared.log("setting autoStop=\(autoStopEnabled)")
         rebuildMenu()
     }
 
@@ -831,6 +1175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if active && !isRouting { return }
         guard sharedState.isBleeping != active else { return }
         sharedState.isBleeping = active
+        AppLogger.shared.log("bleep active=\(active) virtVol=\(Int((sharedState.virtualBleepVolume * 100).rounded()))% monVol=\(Int((sharedState.monitorBleepVolume * 100).rounded()))%")
         updateStatusItem()
         rebuildMenu()
     }
@@ -840,36 +1185,100 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func selectInput(_ sender: NSMenuItem) {
+        let uid = sender.representedObject as? String
+        if let uid = uid {
+            selectedInputUID = uid
+            UserDefaults.standard.set(uid, forKey: "selectedInputUID")
+        }
         selectedInputID = AudioDeviceID(sender.tag)
-        if let dev = devices.first(where: { $0.id == selectedInputID }) {
+        if let dev = devices.first(where: { $0.id == selectedInputID && $0.hasInput }) {
+            selectedInputUID = dev.uid
             UserDefaults.standard.set(dev.uid, forKey: "selectedInputUID")
+            AppLogger.shared.log("select_input \(dev.name)(id=\(dev.id),tr=\(dev.transportCode))")
+        } else if let uid = uid {
+            refreshDevices(logIfChanged: true, source: "selectInput_resolve")
+            if let dev = devices.first(where: { $0.uid == uid && $0.hasInput }) {
+                selectedInputID = dev.id
+                AppLogger.shared.log("select_input \(dev.name)(id=\(dev.id),tr=\(dev.transportCode))")
+            }
         }
         if isRouting { startRouting() } else { rebuildMenu() }
     }
 
     @objc private func selectVirtual(_ sender: NSMenuItem) {
+        let uid = sender.representedObject as? String
+        if let uid = uid {
+            selectedVirtualUID = uid
+            UserDefaults.standard.set(uid, forKey: "selectedVirtualUID")
+        }
         selectedVirtualID = AudioDeviceID(sender.tag)
-        if let dev = devices.first(where: { $0.id == selectedVirtualID }) {
+        if let dev = devices.first(where: { $0.id == selectedVirtualID && $0.hasOutput }) {
+            selectedVirtualUID = dev.uid
             UserDefaults.standard.set(dev.uid, forKey: "selectedVirtualUID")
+            AppLogger.shared.log("select_virtual \(dev.name)(id=\(dev.id))")
+        } else if let uid = uid {
+            refreshDevices(logIfChanged: true, source: "selectVirtual_resolve")
+            if let dev = devices.first(where: { $0.uid == uid && $0.hasOutput }) {
+                selectedVirtualID = dev.id
+                AppLogger.shared.log("select_virtual \(dev.name)(id=\(dev.id))")
+            }
         }
         if isRouting { startRouting() } else { rebuildMenu() }
     }
 
     @objc private func selectMonitor(_ sender: NSMenuItem) {
+        let uid = sender.representedObject as? String
+        if let uid = uid {
+            selectedMonitorUID = uid
+            UserDefaults.standard.set(uid, forKey: "selectedMonitorUID")
+        }
         selectedMonitorID = AudioDeviceID(sender.tag)
-        if let dev = devices.first(where: { $0.id == selectedMonitorID }) {
+        if let dev = devices.first(where: { $0.id == selectedMonitorID && $0.hasOutput }) {
+            selectedMonitorUID = dev.uid
             UserDefaults.standard.set(dev.uid, forKey: "selectedMonitorUID")
+            AppLogger.shared.log("select_monitor \(dev.name)(id=\(dev.id))")
+        } else if let uid = uid {
+            refreshDevices(logIfChanged: true, source: "selectMonitor_resolve")
+            if let dev = devices.first(where: { $0.uid == uid && $0.hasOutput }) {
+                selectedMonitorID = dev.id
+                AppLogger.shared.log("select_monitor \(dev.name)(id=\(dev.id))")
+            }
         }
         if isRouting { startRouting() } else { rebuildMenu() }
     }
 
-    @objc private func setVolume(_ sender: NSMenuItem) {
-        sharedState.bleepVolume = Float(sender.tag) / 100.0
-        rebuildMenu()
+    @objc private func virtualVolumeChanged(_ sender: NSSlider) {
+        let pct = max(0, min(50, Int(sender.doubleValue.rounded())))
+        let vol = Float(pct) / 100.0
+        sharedState.virtualBleepVolume = vol
+        UserDefaults.standard.set(vol, forKey: "virtualBleepVolume")
+        virtualVolumeLabel?.stringValue = "輸出給對方：\(pct)%（上限 50%）"
+        if NSApp.currentEvent?.type == .leftMouseUp {
+            AppLogger.shared.log("setting virtVol=\(pct)%")
+        }
+    }
+
+    @objc private func monitorVolumeChanged(_ sender: NSSlider) {
+        let pct = max(0, min(50, Int(sender.doubleValue.rounded())))
+        let vol = Float(pct) / 100.0
+        sharedState.monitorBleepVolume = vol
+        UserDefaults.standard.set(vol, forKey: "monitorBleepVolume")
+        monitorVolumeLabel?.stringValue = "自己監聽：\(pct)%（上限 50%）"
+        if NSApp.currentEvent?.type == .leftMouseUp {
+            AppLogger.shared.log("setting monVol=\(pct)%")
+        }
+    }
+
+    @objc private func openLogFile() {
+        let url = AppLogger.shared.logURL
+        if !FileManager.default.fileExists(atPath: url.path) {
+            AppLogger.shared.log("log_file_created_by_user")
+        }
+        NSWorkspace.shared.open(url)
     }
 
     @objc private func refreshAction() {
-        refreshDevices()
+        refreshDevices(logIfChanged: true, source: "manual_refresh")
         rebuildMenu()
     }
 
@@ -899,7 +1308,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func rebuildMenu() {
-        let menu = NSMenu()
+        populateMenu(statusMenu)
+    }
+
+    private func populateMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
 
         let statusItemMenu = NSMenuItem(title: "狀態：\(statusMessage)", action: nil, keyEquivalent: "")
         statusItemMenu.isEnabled = false
@@ -924,7 +1337,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bleepItem.isEnabled = isRouting
         menu.addItem(bleepItem)
 
-        let autoStopItem = NSMenuItem(title: "自動停止路由（無通話／休眠）", action: #selector(toggleAutoStop), keyEquivalent: "")
+        let autoStopItem = NSMenuItem(title: "自動停止路由（休眠／闔蓋）", action: #selector(toggleAutoStop), keyEquivalent: "")
         autoStopItem.target = self
         autoStopItem.state = autoStopEnabled ? .on : .off
         menu.addItem(autoStopItem)
@@ -936,6 +1349,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let item = NSMenuItem(title: dev.name, action: #selector(selectInput(_:)), keyEquivalent: "")
             item.target = self
             item.tag = Int(dev.id)
+            item.representedObject = dev.uid
             item.state = (dev.id == selectedInputID) ? .on : .off
             inputMenu.addItem(item)
         }
@@ -948,6 +1362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let item = NSMenuItem(title: dev.name, action: #selector(selectVirtual(_:)), keyEquivalent: "")
             item.target = self
             item.tag = Int(dev.id)
+            item.representedObject = dev.uid
             item.state = (dev.id == selectedVirtualID) ? .on : .off
             virtMenu.addItem(item)
         }
@@ -960,6 +1375,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let item = NSMenuItem(title: dev.name, action: #selector(selectMonitor(_:)), keyEquivalent: "")
             item.target = self
             item.tag = Int(dev.id)
+            item.representedObject = dev.uid
             item.state = (dev.id == selectedMonitorID) ? .on : .off
             monMenu.addItem(item)
         }
@@ -967,20 +1383,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         monParent.submenu = monMenu
         menu.addItem(monParent)
 
-        let volMenu = NSMenu()
-        let currentVolPct = Int((sharedState.bleepVolume * 100).rounded())
-        for pct in [15, 25, 35, 50, 75, 100] {
-            let item = NSMenuItem(title: "\(pct)%", action: #selector(setVolume(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = pct
-            item.state = (pct == currentVolPct) ? .on : .off
-            volMenu.addItem(item)
-        }
-        let volParent = NSMenuItem(title: "逼逼聲音量", action: nil, keyEquivalent: "")
-        volParent.submenu = volMenu
-        menu.addItem(volParent)
+        let virtPct = Int((sharedState.virtualBleepVolume * 100).rounded())
+        let monPct = Int((sharedState.monitorBleepVolume * 100).rounded())
+        menu.addItem(makeVolumeSliderItem(
+            title: "輸出給對方：\(virtPct)%（上限 50%）",
+            value: Double(virtPct),
+            action: #selector(virtualVolumeChanged(_:)),
+            labelOut: &virtualVolumeLabel
+        ))
+        menu.addItem(makeVolumeSliderItem(
+            title: "自己監聽：\(monPct)%（上限 50%）",
+            value: Double(monPct),
+            action: #selector(monitorVolumeChanged(_:)),
+            labelOut: &monitorVolumeLabel
+        ))
 
         menu.addItem(.separator())
+
+        let openLogItem = NSMenuItem(title: "打開日誌檔…", action: #selector(openLogFile), keyEquivalent: "")
+        openLogItem.target = self
+        menu.addItem(openLogItem)
 
         let refreshItem = NSMenuItem(title: "重新偵測音訊裝置", action: #selector(refreshAction), keyEquivalent: "")
         refreshItem.target = self
@@ -989,8 +1411,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let quitItem = NSMenuItem(title: "結束 BleepMic", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
+    }
 
-        statusItem.menu = menu
+    private func makeVolumeSliderItem(title: String, value: Double, action: Selector, labelOut: inout NSTextField?) -> NSMenuItem {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 240, height: 44))
+        let label = NSTextField(labelWithString: title)
+        label.font = NSFont.menuFont(ofSize: 12)
+        label.textColor = NSColor.labelColor
+        label.frame = NSRect(x: 16, y: 22, width: 208, height: 16)
+        container.addSubview(label)
+        labelOut = label
+
+        let slider = NSSlider(value: value, minValue: 0, maxValue: 50, target: self, action: action)
+        slider.frame = NSRect(x: 16, y: 4, width: 208, height: 18)
+        slider.isContinuous = true
+        container.addSubview(slider)
+
+        let item = NSMenuItem()
+        item.view = container
+        return item
     }
 }
 

@@ -41,6 +41,7 @@ swiftc -O -target "${ARCH}-apple-macosx14.0" \
     -framework AVFoundation \
     -framework Carbon \
     -framework CoreAudio \
+    -framework IOKit \
     -o "$APP_DIR/Contents/MacOS/BleepMic" \
     "$SRC"
 
